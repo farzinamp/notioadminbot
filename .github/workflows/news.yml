@@ -1,7 +1,7 @@
 name: news
 on:
   schedule:
-    - cron: "7 * * * *"   # هر ساعت؛ فیلتر ساعت داخل اسکریپت انجام می‌شود
+    - cron: "7 * * * *"
   workflow_dispatch:
 jobs:
   run:
@@ -14,3 +14,4 @@ jobs:
       - run: python bot.py
         env:
           TG_TOKEN: ${{ secrets.TG_TOKEN }}
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
