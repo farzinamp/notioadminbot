@@ -1,28 +1,28 @@
-import os, re, sys, time, calendar, html, requests, feedparser
+import os, re, sys, json, time, calendar, html, requests, feedparser
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
 TOKEN = os.environ["TG_TOKEN"]
+GEMINI_KEY = os.environ["GEMINI_API_KEY"]
 CHAT = "@notiomarkets"
-TZ = "Asia/Tehran"                 # منطقه زمانی ساعت‌های ارسال
-SLOTS = [8, 11, 14, 17, 20, 23]    # ساعت‌های ارسال
-MIN_SCORE = 6                      # حد نصاب مهم بودن (بالاتر = سخت‌گیرتر)
+TZ = "Asia/Tehran"
+SLOTS = [8, 11, 14, 17, 20, 23]
+MIN_SCORE = 6
 
-# (آدرس RSS, امتیاز اضافه برای منبع رسمی)
+# (آدرس RSS, امتیاز منبع رسمی, نام منبع برای نمایش)
 FEEDS = [
-    ("https://www.federalreserve.gov/feeds/press_all.xml", 3),
-    ("https://www.ecb.europa.eu/rss/press.html", 3),
-    ("https://www.cnbc.com/id/20910258/device/rss/rss.html", 0),   # Economy
-    ("https://www.cnbc.com/id/10000664/device/rss/rss.html", 0),   # Finance
-    ("https://www.cnbc.com/id/100003114/device/rss/rss.html", 0),  # Top news
-    ("https://feeds.content.dowjones.io/public/rss/mw_topstories", 0),
-    ("https://feeds.content.dowjones.io/public/rss/mw_marketpulse", 0),
-    ("https://oilprice.com/rss/main", 0),
-    ("https://cointelegraph.com/rss", 0),
-    ("https://www.coindesk.com/arc/outboundfeeds/rss/", 0),
+    ("https://www.federalreserve.gov/feeds/press_all.xml", 3, "فدرال رزرو"),
+    ("https://www.ecb.europa.eu/rss/press.html", 3, "بانک مرکزی اروپا"),
+    ("https://www.cnbc.com/id/20910258/device/rss/rss.html", 0, "CNBC"),
+    ("https://www.cnbc.com/id/10000664/device/rss/rss.html", 0, "CNBC"),
+    ("https://www.cnbc.com/id/100003114/device/rss/rss.html", 0, "CNBC"),
+    ("https://feeds.content.dowjones.io/public/rss/mw_topstories", 0, "MarketWatch"),
+    ("https://feeds.content.dowjones.io/public/rss/mw_marketpulse", 0, "MarketWatch"),
+    ("https://oilprice.com/rss/main", 0, "OilPrice"),
+    ("https://cointelegraph.com/rss", 0, "Cointelegraph"),
+    ("https://www.coindesk.com/arc/outboundfeeds/rss/", 0, "CoinDesk"),
 ]
 
-# دسته‌ها: کلیدواژه -> وزن
 CATEGORIES = {
     "#اقتصاد #بانک_مرکزی": {
         r"federal reserve|\bfed\b|fomc|powell": 5,
@@ -51,8 +51,8 @@ CATEGORIES = {
     },
 }
 
-# محتوای کلیکی و غیرخبری
 PENALTY = r"stocks? to buy|best stocks|how to|should you|top \d+|motley|\bopinion\b|\bsponsored\b|podcast|\bwatch\b:|here's why you"
+
 
 def score(title, summary):
     text = f"{title} {summary}".lower()
@@ -66,6 +66,79 @@ def score(title, summary):
         total -= 6
     return total, best_tag
 
+
+def clean(raw):
+    raw = re.sub(r"(?is)<(script|style|noscript).*?</\1>", " ", raw)
+    raw = re.sub(r"<[^>]+>", " ", raw)
+    return re.sub(r"\s+", " ", html.unescape(raw)).strip()
+
+
+def article_text(url, fallback):
+    """متن مقاله را می‌گیرد؛ اگر نشد از خلاصه RSS استفاده می‌کند."""
+    try:
+        r = requests.get(url, timeout=20, headers={"User-Agent": "Mozilla/5.0"})
+        txt = clean(r.text)
+        if r.status_code == 200 and len(txt) > 600:
+            return txt[:5000]
+    except Exception as ex:
+        print("دریافت متن مقاله ناموفق:", ex)
+    return fallback
+
+
+def gemini_models():
+    """مدل‌های flash موجود را از خود API می‌گیرد تا به نام ثابت وابسته نباشیم."""
+    r = requests.get(
+        "https://generativelanguage.googleapis.com/v1beta/models",
+        params={"key": GEMINI_KEY, "pageSize": 100}, timeout=30)
+    names = [m["name"].split("/")[-1] for m in r.json().get("models", [])
+             if "generateContent" in m.get("supportedGenerationMethods", [])]
+    bad = ("image", "tts", "live", "audio", "embedding", "robotics", "exp", "thinking")
+    flash = [n for n in names if "flash" in n and not any(b in n for b in bad)]
+    main = sorted([n for n in flash if "lite" not in n], reverse=True)
+    lite = sorted([n for n in flash if "lite" in n], reverse=True)
+    return (main + lite)[:5]
+
+
+PROMPT = """تو دبیر یک کانال تلگرامی خبر اقتصادی فارسی هستی. بر اساس خبر زیر یک پست بنویس.
+
+قواعد:
+- فقط بر اساس اطلاعات متن خبر بنویس و هیچ عدد یا ادعایی از خودت اضافه نکن.
+- فارسی روان و ساده؛ نام‌ها و اصطلاحات رایج (Fed، S&P 500، OPEC، ETF) را می‌توانی به همان شکل بنویسی.
+- title: عنوان فارسی کوتاه و گویا.
+- body: توضیح خبر. اگر خبر کوتاه یا کم‌اهمیت‌تر است ۲ تا ۳ خط، و اگر مفصل و مهم است تا ۸ خط. هر خط یک جمله کامل باشد و خط‌ها با \\n جدا شوند.
+- impact: اثر احتمالی روی بازار (دلار، طلا، سهام، نفت، کریپتو؛ هر کدام که مرتبط است) در ۱ تا ۳ خط، با لحن احتمالی مثل «ممکن است» یا «محتمل است».
+- هیچ توصیه خرید یا فروش نکن.
+- خروجی فقط JSON معتبر با کلیدهای title و body و impact باشد.
+
+منبع: {source}
+عنوان انگلیسی: {title}
+متن خبر:
+{text}
+"""
+
+
+def ask_gemini(source, title, text):
+    prompt = PROMPT.format(source=source, title=title, text=text)
+    for model in gemini_models():
+        try:
+            r = requests.post(
+                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                params={"key": GEMINI_KEY},
+                json={"contents": [{"parts": [{"text": prompt}]}],
+                      "generationConfig": {"responseMimeType": "application/json",
+                                           "temperature": 0.4}},
+                timeout=60)
+            raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
+            raw = re.sub(r"^```(?:json)?|```$", "", raw.strip()).strip()
+            data = json.loads(raw)
+            if all(data.get(k) for k in ("title", "body", "impact")):
+                print("مدل استفاده‌شده:", model)
+                return data
+        except Exception as ex:
+            print(f"مدل {model} ناموفق بود:", ex)
+    return None
+
+
 local_hour = datetime.now(ZoneInfo(TZ)).hour
 manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
 
@@ -73,12 +146,11 @@ if not manual and local_hour not in SLOTS:
     print(f"ساعت {local_hour} جزو ساعت‌های ارسال نیست.")
     sys.exit(0)
 
-# اولین نوبت صبح، اخبار شب را هم پوشش می‌دهد
 hours = 24 if manual else (9 if local_hour == SLOTS[0] else 3)
 
 now = time.time()
 candidates = []
-for url, bonus in FEEDS:
+for url, bonus, name in FEEDS:
     try:
         feed = feedparser.parse(url, agent="Mozilla/5.0")
     except Exception as ex:
@@ -88,24 +160,38 @@ for url, bonus in FEEDS:
         t = e.get("published_parsed") or e.get("updated_parsed")
         if not t or now - calendar.timegm(t) > hours * 3600:
             continue
-        summary = re.sub(r"<[^>]+>", " ", e.get("summary", ""))
+        summary = clean(e.get("summary", ""))
         s, tag = score(e.title, summary)
         s += bonus if s > 0 else 0
-        candidates.append((s, calendar.timegm(t), tag, e))
+        candidates.append((s, calendar.timegm(t), tag, name, summary, e))
 
 candidates.sort(key=lambda x: (x[0], x[1]), reverse=True)
-print([(c[0], c[3].title[:60]) for c in candidates[:5]])
+print([(c[0], c[3], c[5].title[:50]) for c in candidates[:5]])
 
 if not candidates or candidates[0][0] < MIN_SCORE:
     print("خبر مهمی پیدا نشد؛ این نوبت ارسال نمی‌شود.")
     sys.exit(0)
 
-_, _, tag, e = candidates[0]
-text = (f"📰 <b>{html.escape(e.title)}</b>\n\n"
-        f"{tag}\n🔗 {e.link}\n\n@notiomarkets")
+_, _, tag, source, summary, e = candidates[0]
+text = article_text(e.link, summary)
+post = ask_gemini(source, e.title, text)
+
+if not post:
+    print("خطا: Gemini پاسخ معتبر نداد. چیزی ارسال نشد.")
+    sys.exit(1)
+
+esc = lambda s: html.escape(str(s).strip())
+msg = (f"📰 <b>{esc(post['title'])}</b>\n\n"
+       f"{esc(post['body'])}\n\n"
+       f"📊 <b>اثر احتمالی بر بازار</b>\n{esc(post['impact'])}\n\n"
+       f"{tag}\n"
+       f"📌 منبع: {source}\n\n"
+       f"@notiomarkets")
+
 r = requests.post(
     f"https://api.telegram.org/bot{TOKEN}/sendMessage",
-    json={"chat_id": CHAT, "text": text, "parse_mode": "HTML"},
+    json={"chat_id": CHAT, "text": msg, "parse_mode": "HTML",
+          "disable_web_page_preview": True},
     timeout=30,
 )
 print(r.status_code, r.text[:150])
