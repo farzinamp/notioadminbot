@@ -86,58 +86,56 @@ def article_text(url, fallback):
 
 
 def gemini_models():
-    """مدل‌های flash موجود را از خود API می‌گیرد تا به نام ثابت وابسته نباشیم."""
-    r = requests.get(
-        "https://generativelanguage.googleapis.com/v1beta/models",
-        params={"key": GEMINI_KEY, "pageSize": 100}, timeout=30)
-    names = [m["name"].split("/")[-1] for m in r.json().get("models", [])
-             if "generateContent" in m.get("supportedGenerationMethods", [])]
-    bad = ("image", "tts", "live", "audio", "embedding", "robotics", "exp", "thinking")
-    flash = [n for n in names if "flash" in n and not any(b in n for b in bad)]
-    main = sorted([n for n in flash if "lite" not in n], reverse=True)
-    lite = sorted([n for n in flash if "lite" in n], reverse=True)
-    return (main + lite)[:5]
-
-
-PROMPT = """تو دبیر یک کانال تلگرامی خبر اقتصادی فارسی هستی. بر اساس خبر زیر یک پست بنویس.
-
-قواعد:
-- فقط بر اساس اطلاعات متن خبر بنویس و هیچ عدد یا ادعایی از خودت اضافه نکن.
-- فارسی روان و ساده؛ نام‌ها و اصطلاحات رایج (Fed، S&P 500، OPEC، ETF) را می‌توانی به همان شکل بنویسی.
-- title: عنوان فارسی کوتاه و گویا.
-- body: توضیح خبر. اگر خبر کوتاه یا کم‌اهمیت‌تر است ۲ تا ۳ خط، و اگر مفصل و مهم است تا ۸ خط. هر خط یک جمله کامل باشد و خط‌ها با \\n جدا شوند.
-- impact: اثر احتمالی روی بازار (دلار، طلا، سهام، نفت، کریپتو؛ هر کدام که مرتبط است) در ۱ تا ۳ خط، با لحن احتمالی مثل «ممکن است» یا «محتمل است».
-- هیچ توصیه خرید یا فروش نکن.
-- خروجی فقط JSON معتبر با کلیدهای title و body و impact باشد.
-
-منبع: {source}
-عنوان انگلیسی: {title}
-متن خبر:
-{text}
-"""
+    """اول نام‌های پایدار (latest)، بعد بقیه‌ی مدل‌های flash غیرآزمایشی."""
+    preferred = ["gemini-flash-latest", "gemini-flash-lite-latest"]
+    try:
+        r = requests.get(
+            "https://generativelanguage.googleapis.com/v1beta/models",
+            params={"key": GEMINI_KEY, "pageSize": 100}, timeout=30)
+        names = [m["name"].split("/")[-1] for m in r.json().get("models", [])
+                 if "generateContent" in m.get("supportedGenerationMethods", [])]
+    except Exception as ex:
+        print("دریافت لیست مدل‌ها ناموفق:", ex)
+        names = []
+    bad = ("image", "tts", "live", "audio", "embedding", "robotics",
+           "exp", "thinking", "omni", "preview", "vision", "computer", "customtools")
+    extra = [n for n in names
+             if "flash" in n and not any(b in n for b in bad) and n not in preferred]
+    extra.sort(key=lambda n: ("lite" in n, n))
+    return (preferred + extra)[:6]
 
 
 def ask_gemini(source, title, text):
     prompt = PROMPT.format(source=source, title=title, text=text)
     for model in gemini_models():
-        try:
-            r = requests.post(
-                f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
-                params={"key": GEMINI_KEY},
-                json={"contents": [{"parts": [{"text": prompt}]}],
-                      "generationConfig": {"responseMimeType": "application/json",
-                                           "temperature": 0.4}},
-                timeout=60)
-            raw = r.json()["candidates"][0]["content"]["parts"][0]["text"]
-            raw = re.sub(r"^```(?:json)?|```$", "", raw.strip()).strip()
-            data = json.loads(raw)
-            if all(data.get(k) for k in ("title", "body", "impact")):
-                print("مدل استفاده‌شده:", model)
-                return data
-        except Exception as ex:
-            print(f"مدل {model} ناموفق بود:", ex)
+        for attempt in range(2):
+            try:
+                r = requests.post(
+                    f"https://generativelanguage.googleapis.com/v1beta/models/{model}:generateContent",
+                    params={"key": GEMINI_KEY},
+                    json={"contents": [{"parts": [{"text": prompt}]}],
+                          "generationConfig": {"responseMimeType": "application/json",
+                                               "temperature": 0.4}},
+                    timeout=90)
+                j = r.json()
+                if "candidates" not in j:
+                    print(f"مدل {model} (کد {r.status_code}):", r.text[:300])
+                    if r.status_code in (429, 500, 503) and attempt == 0:
+                        time.sleep(30)
+                        continue
+                    break
+                raw = j["candidates"][0]["content"]["parts"][0]["text"]
+                raw = re.sub(r"^```(?:json)?|```$", "", raw.strip()).strip()
+                data = json.loads(raw)
+                if all(data.get(k) for k in ("title", "body", "impact")):
+                    print("مدل استفاده‌شده:", model)
+                    return data
+                print(f"مدل {model}: خروجی ناقص:", raw[:200])
+                break
+            except Exception as ex:
+                print(f"مدل {model} ناموفق بود:", ex)
+                break
     return None
-
 
 local_hour = datetime.now(ZoneInfo(TZ)).hour
 manual = os.environ.get("GITHUB_EVENT_NAME") == "workflow_dispatch"
